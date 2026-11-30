@@ -28,8 +28,7 @@ import tempfile
 from typing import Any
 
 
-DEFAULT_REPO = "https://github.com/ghostty-org/ghostty.git"
-DEFAULT_TAG = "v1.4.0"
+DEFAULT_SOURCE_URL = "https://release.files.ghostty.org/1.4.0/ghostty-1.4.0.tar.gz"
 DEFAULT_VENDOR_DIR = "/usr/share/zig"
 ZON_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -358,10 +357,9 @@ def vendor_dependencies_bfs(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Vendor Ghostty v1.4.0 and its dependencies and build offline with --system and --fork."
+        description="Vendor Ghostty 1.4.0 and its dependencies and build offline with --system and --fork."
     )
-    parser.add_argument("--repo", default=os.environ.get("GHOSTTY_REPO", DEFAULT_REPO))
-    parser.add_argument("--tag", default=os.environ.get("GHOSTTY_TAG", DEFAULT_TAG))
+    parser.add_argument("--source-url", default=os.environ.get("GHOSTTY_SOURCE_URL", DEFAULT_SOURCE_URL))
     parser.add_argument("--vendor-dir", default=os.environ.get("ZIG_VENDOR_DIR", DEFAULT_VENDOR_DIR))
     parser.add_argument("--out-dir", default=os.environ.get("BUILD_OUT_DIR", str(Path.cwd() / "zig-out")))
     parser.add_argument("--cache-dir", default=os.environ.get("BUILD_CACHE_DIR", str(Path.cwd() / ".zig-cache")))
@@ -391,9 +389,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="ghostty-build-") as tmp:
         work_dir = Path(tmp)
 
-        print(f"==> Cloning ghostty {args.tag}")
+        print(f"==> Fetching ghostty release tarball: {args.source_url}")
         ghostty_stage = work_dir / "ghostty"
-        clone_and_export_git(args.repo, args.tag, work_dir, ghostty_stage, is_tag=True)
+        download_and_extract_tarball(args.source_url, work_dir, ghostty_stage)
 
         ghostty_manifest = ghostty_stage / "build.zig.zon"
         root_fields = zon_object_fields(query_zon_json(zonq_cmd, ".", ghostty_manifest))
