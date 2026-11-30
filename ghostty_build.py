@@ -43,11 +43,13 @@ LINUX_REQUIRED_LAZY_ROOT_DEPS = {
     "zig_wayland",
     "zf",
     "gobject",
-    # Local ./pkg/* wrappers that still need raw non-system N-V-* assets
+    # Local ./pkg/* wrappers that still need raw non-system N-V-* assets/headers
     "dcimgui",
     "wuffs",
     "gtk4_layer_shell",
     "opengl",
+    "glslang",
+    "spirv_cross",
     # Raw N-V-* data/protocol packages resolved via --system
     "wayland",
     "wayland_protocols",
@@ -57,13 +59,15 @@ LINUX_REQUIRED_LAZY_ROOT_DEPS = {
     "iterm2_themes",
 }
 
-# Lazy N-V-* dependencies inside Ghostty's ./pkg/* wrappers that have no system
-# package on Ubuntu and are required even with `--system`.
+# Lazy N-V-* dependencies inside Ghostty's ./pkg/* wrappers that are requested
+# during configure/build even with `--system` (no system package or header translate).
 LINUX_REQUIRED_LAZY_PKG_DEPS = {
     "bindings",
     "imgui",
     "wuffs",
     "pixels",
+    "glslang",
+    "spirv_cross",
 }
 
 
@@ -422,6 +426,7 @@ def main() -> int:
         f"-Dversion-string={pkg_version}",
         "-Dsentry=false",
         "-Demit-docs=false",
+        "-fsys=highway",
         "--system",
         str(vendor_dir),
         *fork_args,
