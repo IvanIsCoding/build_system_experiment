@@ -1,0 +1,78 @@
+name: Test ghostty vendored build
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build-ghostty:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install system C/C++ libraries and GTK4/Wayland/X11 build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            blueprint-compiler \
+            gettext \
+            glslang-dev \
+            libadwaita-1-dev \
+            libbz2-dev \
+            libegl-dev \
+            libfontconfig-dev \
+            libfreetype-dev \
+            libgl-dev \
+            libglib2.0-dev \
+            libgtk-4-dev \
+            libgtk4-layer-shell-dev \
+            libharfbuzz-dev \
+            libhwy-dev \
+            libonig-dev \
+            libpng-dev \
+            libsimdutf-dev \
+            libspirv-cross-c-shared-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxml2-dev \
+            libxml2-utils \
+            libxrandr-dev \
+            ncurses-bin \
+            pkg-config \
+            wayland-protocols \
+            zlib1g-dev \
+            zstd
+
+      - name: Install Go and Zig
+        uses: jdx/mise-action@v4.3.0
+        with:
+          version: 2026.11.10
+          minimum_release_age: 2d
+          mise_toml: |
+            [tools]
+            go = "1.27.4"
+            zig = "0.17.1"
+
+      - name: Install zon-tools
+        run: |
+          go install github.com/IvanIsCoding/zon-tools/cmd/zonq@latest
+          go install github.com/IvanIsCoding/zon-tools/cmd/zon-edit@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare /usr/share/zig
+        run: |
+          sudo mkdir -p /usr/share/zig
+          sudo chown "$(id -u):$(id -g)" /usr/share/zig
+
+      - name: Vendor and build Ghostty (dynamically linking system libraries)
+        run: python3 ./ghostty_build.py

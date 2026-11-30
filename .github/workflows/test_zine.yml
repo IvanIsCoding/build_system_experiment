@@ -22,8 +22,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
-            libcmark-gfm-dev \
-            libcmark-gfm-extensions-dev \
             libtree-sitter-dev
 
       - name: Install Go and Zig

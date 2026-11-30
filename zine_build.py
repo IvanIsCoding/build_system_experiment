@@ -199,37 +199,12 @@ def vendor_directory(src_dir: Path, dest_dir: Path) -> None:
 
 
 def patch_for_system_c_libs(vendor_dir: Path) -> None:
-    """Patch vendored supermd and tree_sitter to dynamically link system C libraries."""
-    supermd_build = vendor_dir / "supermd" / "build.zig"
-    if supermd_build.is_file():
-        src = supermd_build.read_text(encoding="utf-8")
-        replacements = [
-            (
-                '    t.linkLibrary(gfm.artifact("cmark-gfm"));\n'
-                '    t.linkLibrary(gfm.artifact("cmark-gfm-extensions"));',
-                '    t.addIncludePath(gfm.path("."));\n'
-                '    t.addSystemIncludePath(.{ .cwd_relative = "/usr/include" });',
-            ),
-            (
-                '    supermd.linkLibrary(gfm.artifact("cmark-gfm"));\n'
-                '    supermd.linkLibrary(gfm.artifact("cmark-gfm-extensions"));',
-                '    supermd.linkSystemLibrary("cmark-gfm", .{});\n'
-                '    supermd.linkSystemLibrary("cmark-gfm-extensions", .{});',
-            ),
-            (
-                '    unit_tests.root_module.linkLibrary(gfm.artifact("cmark-gfm"));\n'
-                '    unit_tests.root_module.linkLibrary(gfm.artifact("cmark-gfm-extensions"));',
-                '    unit_tests.root_module.linkSystemLibrary("cmark-gfm", .{});\n'
-                '    unit_tests.root_module.linkSystemLibrary("cmark-gfm-extensions", .{});',
-            ),
-        ]
-        for old, new in replacements:
-            if old not in src:
-                raise RuntimeError(f"Expected snippet not found in {supermd_build}: {old!r}")
-            src = src.replace(old, new, 1)
-        supermd_build.write_text(src, encoding="utf-8")
-        print(f"==> Patched {supermd_build} to dynamically link system libcmark-gfm & libcmark-gfm-extensions")
+    """Patch vendored tree_sitter to dynamically link system libtree-sitter.
 
+    Note: supermd depends on kristoff-it/cmark-gfm, a fork that adds custom APIs
+    (`cmark_node_get_footnote_def_count`, `cmark_node_get_footnote_ref_ix`) not
+    present in upstream Ubuntu `libcmark-gfm-dev`, so cmark_gfm must stay vendored.
+    """
     ts_build = vendor_dir / "tree_sitter" / "build.zig"
     if ts_build.is_file():
         src = ts_build.read_text(encoding="utf-8")
@@ -442,10 +417,9 @@ def main() -> int:
         ldd_out = run_cmd(["ldd", str(zine_bin)], capture_output=True).stdout.decode("utf-8")
         print(ldd_out)
         if args.link_system_c:
-            for expected_lib in ("libcmark-gfm", "libcmark-gfm-extensions", "libtree-sitter"):
-                if expected_lib not in ldd_out:
-                    raise RuntimeError(f"Expected {expected_lib} to be dynamically linked in {zine_bin}")
-            print("==> Verified dynamic linking to libcmark-gfm, libcmark-gfm-extensions, and libtree-sitter")
+            if "libtree-sitter" not in ldd_out:
+                raise RuntimeError(f"Expected libtree-sitter to be dynamically linked in {zine_bin}")
+            print("==> Verified dynamic linking to system libtree-sitter")
 
     return 0
 
