@@ -230,6 +230,7 @@ def main() -> int:
 
     fork_args = [f"--fork={d}" for d in fork_dirs]
     common_zig_args = [
+        "--verbose",
         "--system",
         str(vendor_dir),
         *fork_args,

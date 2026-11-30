@@ -1,0 +1,50 @@
+name: Test zine vendored build
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build-zine:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install system C libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libcmark-gfm-dev \
+            libcmark-gfm-extensions-dev \
+            libtree-sitter-dev
+
+      - name: Install Go and Zig
+        uses: jdx/mise-action@v4.3.0
+        with:
+          version: 2026.11.10
+          minimum_release_age: 2d
+          mise_toml: |
+            [tools]
+            go = "1.27.4"
+            zig = "0.17.1"
+
+      - name: Install zonq
+        run: |
+          go install github.com/IvanIsCoding/zon-tools/cmd/zonq@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare /usr/share/zig
+        run: |
+          sudo mkdir -p /usr/share/zig
+          sudo chown "$(id -u):$(id -g)" /usr/share/zig
+
+      - name: Vendor and build zine (dynamically linking system C deps)
+        run: python3 ./zine_build.py --link-system-c
