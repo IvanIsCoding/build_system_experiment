@@ -14,6 +14,7 @@ from collections import deque
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -26,12 +27,13 @@ import urllib.request
 DEFAULT_REPO = "https://github.com/kristoff-it/zine.git"
 DEFAULT_TAG = "v0.14.1"
 DEFAULT_VENDOR_DIR = "/usr/share/zig"
+ZON_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
-def resolve_zonq_cmd(zon_tools_dir: str | None) -> list[str]:
-    """Resolve how to invoke zonq without installing anything to PATH locally."""
-    if shutil.which("zonq"):
-        return ["zonq"]
+def resolve_zon_tool_cmd(tool: str, zon_tools_dir: str | None) -> list[str]:
+    """Resolve how to invoke a zon-tools CLI without installing to PATH locally."""
+    if shutil.which(tool):
+        return [tool]
 
     candidates: list[Path] = []
     if zon_tools_dir:
@@ -42,9 +44,9 @@ def resolve_zonq_cmd(zon_tools_dir: str | None) -> list[str]:
     ])
     for candidate in candidates:
         if candidate.is_dir():
-            return ["go", "-C", str(candidate), "run", "./cmd/zonq"]
+            return ["go", "-C", str(candidate), "run", f"./cmd/{tool}"]
 
-    return ["go", "run", "github.com/IvanIsCoding/zon-tools/cmd/zonq@latest"]
+    return ["go", "run", f"github.com/IvanIsCoding/zon-tools/cmd/{tool}@latest"]
 
 
 def run_cmd(
@@ -71,6 +73,40 @@ def query_zon_json(zonq_cmd: list[str], expr: str, manifest_path: Path) -> dict[
         capture_output=True,
     )
     return json.loads(result.stdout.decode("utf-8"))
+
+
+def format_zon_ident(name: str) -> str:
+    if ZON_IDENT_RE.match(name):
+        return name
+    return f"@{json.dumps(name)}"
+
+
+def align_dependency_pin(
+    zon_edit_cmd: list[str],
+    manifest_path: Path,
+    dep_key: str,
+    canonical_url: str,
+    canonical_hash: str,
+) -> None:
+    """Align a dependency's .url and .hash in build.zig.zon via zon-edit.
+
+    Workaround for Zig 0.17.1 Maker.zig bug where two distinct hashes mapping to
+    the same --fork (for a package that itself has dependencies, e.g. translate_c)
+    trigger `putAssumeCapacityNoClobber` panic (SIGABRT).
+    """
+    dep_path = f".dependencies.{format_zon_ident(dep_key)}"
+    run_cmd([
+        *zon_edit_cmd,
+        "--file",
+        str(manifest_path.resolve()),
+        "set",
+        f"{dep_path}.url",
+        json.dumps(canonical_url),
+        "--then",
+        "set",
+        f"{dep_path}.hash",
+        json.dumps(canonical_hash),
+    ])
 
 
 def zon_object_fields(node: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -127,7 +163,10 @@ def download_and_extract_tarball(url: str, work_dir: Path, stage_dir: Path) -> N
     extract_dir = work_dir / f"extract-{stage_dir.name}"
     extract_dir.mkdir(parents=True, exist_ok=True)
     with tarfile.open(archive_path, mode="r:*") as tf:
-        tf.extractall(path=extract_dir)
+        if sys.version_info >= (3, 12):
+            tf.extractall(path=extract_dir, filter="data")
+        else:
+            tf.extractall(path=extract_dir)
 
     entries = list(extract_dir.iterdir())
     if len(entries) == 1 and entries[0].is_dir():
@@ -217,11 +256,13 @@ def vendor_dependencies_bfs(
     vendor_dir: Path,
     work_dir: Path,
     zonq_cmd: list[str],
+    zon_edit_cmd: list[str],
     root_pkg_name: str,
 ) -> list[Path]:
     """BFS-traverse build.zig.zon dependencies so root-level pins win on duplicate ProjectIds."""
     fork_dirs: list[Path] = []
     seen_pkgs: set[str] = {root_pkg_name}
+    canonical_pins: dict[str, tuple[str, str]] = {}
     seen_hashes: set[str] = set()
     queue: deque[Path] = deque([root_manifest])
     counter = 0
@@ -255,8 +296,14 @@ def vendor_dependencies_bfs(
             if not is_raw_pkg and dep_hash:
                 # Extract Zig package name prefix if already vendored (e.g. translate_c 2.0.2 vs 0.0.0).
                 hash_pkg_name = dep_hash.split("-", 1)[0]
-                if hash_pkg_name in seen_pkgs:
-                    print(f"==> Skipping already-vendored package '{hash_pkg_name}' (dep '{dep_key}')")
+                if hash_pkg_name in canonical_pins:
+                    canon_url, canon_hash = canonical_pins[hash_pkg_name]
+                    if dep_hash != canon_hash:
+                        print(
+                            f"==> Aligning {manifest_path} dependency '{dep_key}' "
+                            f"({dep_hash} -> {canon_hash}) via zon-edit"
+                        )
+                        align_dependency_pin(zon_edit_cmd, manifest_path, dep_key, canon_url, canon_hash)
                     seen_hashes.add(dep_hash)
                     continue
 
@@ -270,11 +317,20 @@ def vendor_dependencies_bfs(
                 dep_root = query_zon_json(zonq_cmd, ".", dep_manifest)
                 dep_pkg_name = zon_scalar(zon_object_fields(dep_root).get("name")) or dep_key
                 if dep_pkg_name in seen_pkgs:
-                    print(f"==> Package '{dep_pkg_name}' already vendored; keeping earlier pin")
+                    if dep_pkg_name in canonical_pins and dep_hash:
+                        canon_url, canon_hash = canonical_pins[dep_pkg_name]
+                        if dep_hash != canon_hash:
+                            print(
+                                f"==> Aligning {manifest_path} dependency '{dep_key}' "
+                                f"({dep_hash} -> {canon_hash}) via zon-edit"
+                            )
+                            align_dependency_pin(zon_edit_cmd, manifest_path, dep_key, canon_url, canon_hash)
                 else:
                     dep_vendor_dir = vendor_dir / dep_pkg_name
                     vendor_directory(dep_stage, dep_vendor_dir)
                     seen_pkgs.add(dep_pkg_name)
+                    if dep_hash:
+                        canonical_pins[dep_pkg_name] = (dep_url, dep_hash)
                     fork_dirs.append(dep_vendor_dir)
                     queue.append(dep_vendor_dir / "build.zig.zon")
                     print(f"==> Vendored Zig package '{dep_pkg_name}' to {dep_vendor_dir}")
@@ -311,6 +367,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+
     args = parse_args()
 
     vendor_dir = Path(args.vendor_dir)
@@ -320,7 +379,8 @@ def main() -> int:
 
     out_dir = Path(args.out_dir).resolve()
     cache_dir = Path(args.cache_dir).resolve()
-    zonq_cmd = resolve_zonq_cmd(args.zon_tools_dir)
+    zonq_cmd = resolve_zon_tool_cmd("zonq", args.zon_tools_dir)
+    zon_edit_cmd = resolve_zon_tool_cmd("zon-edit", args.zon_tools_dir)
 
     vendor_dir.mkdir(parents=True, exist_ok=True)
 
@@ -348,6 +408,7 @@ def main() -> int:
             vendor_dir,
             work_dir,
             zonq_cmd,
+            zon_edit_cmd,
             pkg_name,
         )
 

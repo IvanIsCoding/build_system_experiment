@@ -36,9 +36,10 @@ jobs:
             go = "1.27.4"
             zig = "0.17.1"
 
-      - name: Install zonq
+      - name: Install zon-tools
         run: |
           go install github.com/IvanIsCoding/zon-tools/cmd/zonq@latest
+          go install github.com/IvanIsCoding/zon-tools/cmd/zon-edit@latest
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Prepare /usr/share/zig
