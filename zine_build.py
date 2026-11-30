@@ -420,7 +420,7 @@ def main() -> int:
         "zig",
         "build",
         "--verbose",
-        f"-Dversion={pkg_version}",
+        "-Dno-git-version=true",
         "--system",
         str(vendor_dir),
         *fork_args,
