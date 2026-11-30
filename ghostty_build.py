@@ -26,7 +26,6 @@ import sys
 import tarfile
 import tempfile
 from typing import Any
-import urllib.request
 
 
 DEFAULT_REPO = "https://github.com/ghostty-org/ghostty.git"
@@ -196,7 +195,7 @@ def download_and_extract_tarball(url: str, work_dir: Path, stage_dir: Path) -> N
             suffix = ext
             break
     archive_path = work_dir / f"archive-{stage_dir.name}{suffix}"
-    urllib.request.urlretrieve(url, archive_path)
+    run_cmd(["curl", "-fsSL", "-o", str(archive_path), url])
 
     extract_dir = work_dir / f"extract-{stage_dir.name}"
     extract_dir.mkdir(parents=True, exist_ok=True)
