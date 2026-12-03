@@ -2,9 +2,9 @@
 """Vendor zine (v0.14.1) and its full dependency tree into an absolute directory
 (default: /usr/share/zig) and build offline using `zig build --system` and `--fork`.
 
-Optionally (--link-system-c), patches vendored supermd and tree_sitter build.zig
-to dynamically link Ubuntu/system C libraries (libcmark-gfm, libcmark-gfm-extensions,
-and libtree-sitter) instead of compiling their bundled C sources statically.
+Optionally (--link-system-c), patches vendored tree_sitter build.zig to
+dynamically link Ubuntu/system libtree-sitter instead of compiling its bundled
+C runtime statically.
 """
 
 from __future__ import annotations
@@ -14,20 +14,28 @@ from collections import deque
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
-from typing import Any
 import urllib.request
 
 
 DEFAULT_REPO = "https://github.com/kristoff-it/zine.git"
 DEFAULT_TAG = "v0.14.1"
 DEFAULT_VENDOR_DIR = "/usr/share/zig"
-ZON_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+LINUX_DEPS_QUERY = (
+    'select(has("dependencies")) | .dependencies | to_entries[] '
+    '| select(.value | has("url") and (.lazy? | not)) '
+    '| .key, .value.url, .value.hash?'
+)
+DARWIN_DEPS_QUERY = (
+    'select(has("dependencies")) | .dependencies | to_entries[] '
+    '| select(.value | has("url")) '
+    '| .key, .value.url, .value.hash?, .value.lazy?'
+)
 
 
 def resolve_zon_tool_cmd(tool: str, zon_tools_dir: str | None) -> list[str]:
@@ -65,23 +73,35 @@ def run_cmd(
     )
 
 
-def query_zon_json(zonq_cmd: list[str], expr: str, manifest_path: Path) -> dict[str, Any]:
-    """Query a ZON file via `zonq --json` (passed on stdin so `go -C` works cleanly)."""
-    result = run_cmd(
-        [*zonq_cmd, "--json", expr],
+def zonq_records(
+    zonq_cmd: list[str],
+    expr: str,
+    manifest_path: Path,
+    width: int,
+) -> list[tuple[str | None, ...]]:
+    """Run a NUL-delimited `zonq -0 --format=plain` query and group outputs into records."""
+    out = run_cmd(
+        [*zonq_cmd, "-0", "--format=plain", expr],
         input_bytes=manifest_path.read_bytes(),
         capture_output=True,
-    )
-    return json.loads(result.stdout.decode("utf-8"))
+    ).stdout
+    if not out:
+        return []
+    fields = [None if f == "null" else f for f in out.decode("utf-8").split("\x00")[:-1]]
+    return [tuple(fields[i : i + width]) for i in range(0, len(fields), width)]
 
 
-def format_zon_ident(name: str) -> str:
-    if ZON_IDENT_RE.match(name):
-        return name
-    return f"@{json.dumps(name)}"
+def format_zon_ident(zonq_cmd: list[str], name: str) -> str:
+    """Format a dependency key as a valid ZON identifier via `zonq --format=ident`."""
+    return run_cmd(
+        [*zonq_cmd, "--format=ident", "."],
+        input_bytes=json.dumps(name).encode("utf-8"),
+        capture_output=True,
+    ).stdout.decode("utf-8").strip()
 
 
 def align_dependency_pin(
+    zonq_cmd: list[str],
     zon_edit_cmd: list[str],
     manifest_path: Path,
     dep_key: str,
@@ -94,7 +114,7 @@ def align_dependency_pin(
     the same --fork (for a package that itself has dependencies, e.g. translate_c)
     trigger `putAssumeCapacityNoClobber` panic (SIGABRT).
     """
-    dep_path = f".dependencies.{format_zon_ident(dep_key)}"
+    dep_path = f".dependencies.{format_zon_ident(zonq_cmd, dep_key)}"
     run_cmd([
         *zon_edit_cmd,
         "--file",
@@ -107,25 +127,6 @@ def align_dependency_pin(
         f"{dep_path}.hash",
         json.dumps(canonical_hash),
     ])
-
-
-def zon_object_fields(node: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    if node.get("kind") != "object":
-        return {}
-    fields: dict[str, dict[str, Any]] = {}
-    for entry in node.get("value", []):
-        name = entry.get("name")
-        if isinstance(name, str):
-            fields[name] = entry["value"]
-    return fields
-
-
-def zon_scalar(node: dict[str, Any] | None) -> Any:
-    if not node:
-        return None
-    if node.get("kind") in ("string", "enum", "bool"):
-        return node.get("value")
-    return None
 
 
 def clone_and_export_git(
@@ -183,7 +184,6 @@ def fetch_dependency(url: str, work_dir: Path, stage_dir: Path) -> None:
         repo_part, git_rev = git_spec.split("#", 1)
         if not git_rev:
             raise RuntimeError(f"Git dependency URL has empty #rev fragment: {url}")
-        # Strip optional ?ref=... query parameter used by Zig's fetcher.
         git_repo = repo_part.split("?", 1)[0]
         clone_and_export_git(git_repo, git_rev, work_dir, stage_dir, is_tag=False)
     elif url.startswith(("https://", "http://")):
@@ -226,6 +226,23 @@ def patch_for_system_c_libs(vendor_dir: Path) -> None:
         print(f"==> Patched {ts_build} to dynamically link system libtree-sitter")
 
 
+def query_deps(zonq_cmd: list[str], manifest_path: Path) -> list[tuple[str, str, str | None]]:
+    if sys.platform == "darwin":
+        deps: list[tuple[str, str, str | None]] = []
+        for dep_key, dep_url, dep_hash, dep_lazy in zonq_records(zonq_cmd, DARWIN_DEPS_QUERY, manifest_path, 4):
+            assert dep_key and dep_url
+            if dep_lazy == "true" and dep_key != "frameworks":
+                continue
+            deps.append((dep_key, dep_url, dep_hash))
+        return deps
+
+    return [
+        (dep_key, dep_url, dep_hash)
+        for dep_key, dep_url, dep_hash in zonq_records(zonq_cmd, LINUX_DEPS_QUERY, manifest_path, 3)
+        if dep_key and dep_url
+    ]
+
+
 def vendor_dependencies_bfs(
     root_manifest: Path,
     vendor_dir: Path,
@@ -244,32 +261,12 @@ def vendor_dependencies_bfs(
 
     while queue:
         manifest_path = queue.popleft()
-        root_node = query_zon_json(zonq_cmd, ".", manifest_path)
-        deps_node = zon_object_fields(root_node).get("dependencies")
-        if not deps_node:
-            continue
-
-        for dep_key, dep_node in zon_object_fields(deps_node).items():
-            dep_fields = zon_object_fields(dep_node)
-            dep_url = zon_scalar(dep_fields.get("url"))
-            dep_hash = zon_scalar(dep_fields.get("hash"))
-            dep_lazy = bool(zon_scalar(dep_fields.get("lazy")))
-
-            if not dep_url:
-                continue
-
-            # Skip lazy deps except xcode-frameworks on macOS.
-            if dep_lazy and not (dep_key == "frameworks" and sys.platform == "darwin"):
-                print(f"==> Skipping lazy dependency '{dep_key}'")
-                continue
-
+        for dep_key, dep_url, dep_hash in query_deps(zonq_cmd, manifest_path):
             if dep_hash and dep_hash in seen_hashes:
                 continue
 
-            # Named Zig packages have hashes like "<name>-<ver>-..."; raw packages start with "N-V-".
             is_raw_pkg = bool(dep_hash and dep_hash.startswith("N-V-"))
             if not is_raw_pkg and dep_hash:
-                # Extract Zig package name prefix if already vendored (e.g. translate_c 2.0.2 vs 0.0.0).
                 hash_pkg_name = dep_hash.split("-", 1)[0]
                 if hash_pkg_name in canonical_pins:
                     canon_url, canon_hash = canonical_pins[hash_pkg_name]
@@ -278,7 +275,7 @@ def vendor_dependencies_bfs(
                             f"==> Aligning {manifest_path} dependency '{dep_key}' "
                             f"({dep_hash} -> {canon_hash}) via zon-edit"
                         )
-                        align_dependency_pin(zon_edit_cmd, manifest_path, dep_key, canon_url, canon_hash)
+                        align_dependency_pin(zonq_cmd, zon_edit_cmd, manifest_path, dep_key, canon_url, canon_hash)
                     seen_hashes.add(dep_hash)
                     continue
 
@@ -289,8 +286,7 @@ def vendor_dependencies_bfs(
 
             dep_manifest = dep_stage / "build.zig.zon"
             if dep_manifest.is_file() and not is_raw_pkg:
-                dep_root = query_zon_json(zonq_cmd, ".", dep_manifest)
-                dep_pkg_name = zon_scalar(zon_object_fields(dep_root).get("name")) or dep_key
+                dep_pkg_name = zonq_records(zonq_cmd, ".name?", dep_manifest, 1)[0][0] or dep_key
                 if dep_pkg_name in seen_pkgs:
                     if dep_pkg_name in canonical_pins and dep_hash:
                         canon_url, canon_hash = canonical_pins[dep_pkg_name]
@@ -299,7 +295,7 @@ def vendor_dependencies_bfs(
                                 f"==> Aligning {manifest_path} dependency '{dep_key}' "
                                 f"({dep_hash} -> {canon_hash}) via zon-edit"
                             )
-                            align_dependency_pin(zon_edit_cmd, manifest_path, dep_key, canon_url, canon_hash)
+                            align_dependency_pin(zonq_cmd, zon_edit_cmd, manifest_path, dep_key, canon_url, canon_hash)
                 else:
                     dep_vendor_dir = vendor_dir / dep_pkg_name
                     vendor_directory(dep_stage, dep_vendor_dir)
@@ -336,7 +332,7 @@ def parse_args() -> argparse.Namespace:
         "--link-system-c",
         action="store_true",
         default=os.environ.get("LINK_SYSTEM_C", "").lower() in ("1", "true", "yes"),
-        help="Patch supermd and tree_sitter to dynamically link system libcmark-gfm and libtree-sitter",
+        help="Patch tree_sitter to dynamically link system libtree-sitter",
     )
     return parser.parse_args()
 
@@ -367,9 +363,7 @@ def main() -> int:
         clone_and_export_git(args.repo, args.tag, work_dir, zine_stage, is_tag=True)
 
         zine_manifest = zine_stage / "build.zig.zon"
-        root_fields = zon_object_fields(query_zon_json(zonq_cmd, ".", zine_manifest))
-        pkg_name = zon_scalar(root_fields.get("name"))
-        pkg_version = zon_scalar(root_fields.get("version"))
+        pkg_name, pkg_version = zonq_records(zonq_cmd, ".name, .version?", zine_manifest, 2)[0]
         if not pkg_name:
             raise RuntimeError("Could not determine .name from zine build.zig.zon")
         print(f"==> Discovered root package: {pkg_name} ({pkg_version})")

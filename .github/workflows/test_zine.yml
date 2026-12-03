@@ -39,6 +39,8 @@ jobs:
           go install github.com/IvanIsCoding/zon-tools/cmd/zonq@latest
           go install github.com/IvanIsCoding/zon-tools/cmd/zon-edit@latest
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          zonq --version
+          zon-edit --version
 
       - name: Prepare /usr/share/zig
         run: |

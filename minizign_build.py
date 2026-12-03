@@ -6,19 +6,23 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any
 
 
 DEFAULT_REPO = "https://github.com/jedisct1/zig-minisign.git"
 DEFAULT_TAG = "0.1.14"
 DEFAULT_VENDOR_DIR = "/usr/share/zig"
+
+DEPS_QUERY = (
+    'select(has("dependencies")) | .dependencies | to_entries[] '
+    '| select(.value | has("url") and (.lazy? | not)) '
+    '| .key, .value.url, .value.hash?'
+)
 
 
 def resolve_zonq_cmd(zon_tools_dir: str | None) -> list[str]:
@@ -56,36 +60,32 @@ def run_cmd(
     )
 
 
-def query_zon_json(zonq_cmd: list[str], expr: str, manifest_path: Path) -> dict[str, Any]:
-    """Query a ZON file via `zonq --json` (passed on stdin so `go -C` works cleanly)."""
-    result = run_cmd(
-        [*zonq_cmd, "--json", expr],
+def zonq_records(
+    zonq_cmd: list[str],
+    expr: str,
+    manifest_path: Path,
+    width: int,
+) -> list[tuple[str | None, ...]]:
+    """Run a NUL-delimited `zonq -0 --format=plain` query and group outputs into records."""
+    out = run_cmd(
+        [*zonq_cmd, "-0", "--format=plain", expr],
         input_bytes=manifest_path.read_bytes(),
         capture_output=True,
-    )
-    return json.loads(result.stdout.decode("utf-8"))
+    ).stdout
+    if not out:
+        return []
+    fields = [None if f == "null" else f for f in out.decode("utf-8").split("\x00")[:-1]]
+    return [tuple(fields[i : i + width]) for i in range(0, len(fields), width)]
 
 
-def zon_object_fields(node: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    if node.get("kind") != "object":
-        return {}
-    fields: dict[str, dict[str, Any]] = {}
-    for entry in node.get("value", []):
-        name = entry.get("name")
-        if isinstance(name, str):
-            fields[name] = entry["value"]
-    return fields
-
-
-def zon_scalar_str(node: dict[str, Any] | None) -> str | None:
-    if not node:
-        return None
-    if node.get("kind") in ("string", "enum") and isinstance(node.get("value"), str):
-        return node["value"]
-    return None
-
-
-def clone_and_export_git(repo_url: str, rev: str, work_dir: Path, stage_dir: Path, *, is_tag: bool = False) -> None:
+def clone_and_export_git(
+    repo_url: str,
+    rev: str,
+    work_dir: Path,
+    stage_dir: Path,
+    *,
+    is_tag: bool = False,
+) -> None:
     """Clone a git repo without triggering background gc/maintenance and export a clean tree."""
     repo_dir = work_dir / f"repo-{stage_dir.name}"
     stage_dir.mkdir(parents=True, exist_ok=True)
@@ -119,19 +119,8 @@ def vendor_dependencies(
     fork_dirs: list[Path],
     seen_pkgs: set[str],
 ) -> None:
-    root = query_zon_json(zonq_cmd, ".", manifest_path)
-    fields = zon_object_fields(root)
-    deps_node = fields.get("dependencies")
-    if not deps_node:
-        return
-
-    for dep_key, dep_node in zon_object_fields(deps_node).items():
-        dep_fields = zon_object_fields(dep_node)
-        dep_url = zon_scalar_str(dep_fields.get("url"))
-        dep_hash = zon_scalar_str(dep_fields.get("hash"))
-        if not dep_url:
-            continue
-
+    for dep_key, dep_url, dep_hash in zonq_records(zonq_cmd, DEPS_QUERY, manifest_path, 3):
+        assert dep_key and dep_url
         print(f"==> Found dependency '{dep_key}': url={dep_url} hash={dep_hash}")
 
         if not dep_url.startswith("git+"):
@@ -150,8 +139,7 @@ def vendor_dependencies(
         dep_pkg_name = dep_key
         dep_manifest = dep_stage / "build.zig.zon"
         if dep_manifest.is_file():
-            dep_root = query_zon_json(zonq_cmd, ".", dep_manifest)
-            dep_pkg_name = zon_scalar_str(zon_object_fields(dep_root).get("name")) or dep_key
+            dep_pkg_name = zonq_records(zonq_cmd, ".name?", dep_manifest, 1)[0][0] or dep_key
 
         dep_vendor_dir = vendor_dir / dep_pkg_name
         if dep_pkg_name not in seen_pkgs:
@@ -185,6 +173,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+
     args = parse_args()
 
     vendor_dir = Path(args.vendor_dir)
@@ -206,9 +197,7 @@ def main() -> int:
         clone_and_export_git(args.repo, args.tag, work_dir, minisign_stage, is_tag=True)
 
         minisign_manifest = minisign_stage / "build.zig.zon"
-        root_fields = zon_object_fields(query_zon_json(zonq_cmd, ".", minisign_manifest))
-        pkg_name = zon_scalar_str(root_fields.get("name"))
-        pkg_version = zon_scalar_str(root_fields.get("version"))
+        pkg_name, pkg_version = zonq_records(zonq_cmd, ".name, .version?", minisign_manifest, 2)[0]
         if not pkg_name:
             raise RuntimeError("Could not determine .name from zig-minisign build.zig.zon")
         print(f"==> Discovered root package: {pkg_name} ({pkg_version})")
